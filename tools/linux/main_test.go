@@ -2,11 +2,14 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -55,6 +58,13 @@ func TestDiscover(t *testing.T) {
 	if !reflect.DeepEqual(got, e) {
 		t.Fatal(got)
 	}
+	must(t, writeFile(filepath.Join(proc, "3/comm"), []byte("CrBrowserMain\n"), 0600))
+	must(t, writeFile(filepath.Join(proc, "3/cmdline"), []byte("C:\\Program Files (x86)\\Battle.net\\Battle.net.exe\x00--flag\x00"), 0600))
+	must(t, writeFile(filepath.Join(proc, "5/comm"), []byte("CrBrowserMain\n"), 0600))
+	must(t, writeFile(filepath.Join(proc, "5/cmdline"), []byte("C:\\Other\\Launcher.exe\x00"), 0600))
+	if got, err = discover(proc); err != nil || !reflect.DeepEqual(got, e) {
+		t.Fatal(got, err)
+	}
 	session(t, proc, "4", "bin", fixture(t, t.TempDir()), "")
 	if _, err := discover(proc); err == nil || !strings.Contains(err.Error(), "Multiple") {
 		t.Fatal(err)
@@ -68,6 +78,102 @@ func TestManagedRunners(t *testing.T) {
 		if _, err := discover(proc); !errors.Is(err, managed) {
 			t.Fatal(err)
 		}
+	}
+}
+
+// umu-launcher runs Battle.net in a container: the process is renamed, carries
+// Steam's variables, and its root is not readable from outside.
+func umuSession(t *testing.T, proc string, e environment) string {
+	proton := filepath.Join(filepath.Dir(e.Prefix), "GE-Proton")
+	loader := filepath.Join(proton, "files/lib/wine/i386-unix/wine-preloader")
+	must(t, writeFile(loader, nil, 0755))
+	must(t, writeFile(filepath.Join(proton, "files/bin/wine"), nil, 0755))
+	must(t, os.Symlink(".", filepath.Join(e.Prefix, "pfx")))
+	environ := "WINEPREFIX=" + e.Prefix + "/pfx/\x00PROTONPATH=" + proton +
+		"\x00GAMEID=umu-battlenet\x00STEAM_COMPAT_DATA_PATH=" + e.Prefix + "\x00SteamAppId=battlenet\x00WINEDLLOVERRIDES=dxgi=n\x00"
+	p := filepath.Join(proc, "7")
+	must(t, writeFile(filepath.Join(p, "comm"), []byte("CrBrowserMain\n"), 0600))
+	must(t, writeFile(filepath.Join(p, "cmdline"), []byte("C:\\Program Files (x86)\\Battle.net\\Battle.net.exe\x00"), 0600))
+	must(t, os.Symlink(loader, filepath.Join(p, "exe")))
+	must(t, writeFile(filepath.Join(p, "environ"), []byte(environ), 0600))
+	p = filepath.Join(proc, "8")
+	must(t, writeFile(filepath.Join(p, "comm"), []byte("wineserver\n"), 0600))
+	must(t, writeFile(filepath.Join(p, "environ"), []byte(environ+"WINESERVERSOCKET=3\x00WINELOADER=/wine\x00"), 0600))
+	must(t, os.MkdirAll(filepath.Join(p, "ns"), 0755))
+	must(t, os.MkdirAll(filepath.Join(proc, "self/ns"), 0755))
+	must(t, os.Symlink("user:[2]", filepath.Join(p, "ns/user")))
+	must(t, os.Symlink("user:[1]", filepath.Join(proc, "self/ns/user")))
+	return proton
+}
+
+func TestUmu(t *testing.T) {
+	proc := t.TempDir()
+	procfs = proc
+	t.Cleanup(func() { procfs = "/proc" })
+	e := fixture(t, t.TempDir())
+	proton := umuSession(t, proc, e)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	t.Setenv("WINEDLLOVERRIDES", "")
+	want := environment{Prefix: e.Prefix, Wine: filepath.Join(proton, "files/bin/wine"), Proton: proton, GameID: "umu-battlenet"}
+	got, err := discover(proc)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatal(got, err)
+	}
+
+	// Battle.net owns the prefix from another container, so join it.
+	cmd := got.command("app.exe", "--lan")
+	if !reflect.DeepEqual(cmd.Args, []string{"nsenter", "-t", "8", "-U", "-m", "--preserve-credentials", "--", want.Wine, "app.exe", "--lan"}) {
+		t.Fatal(cmd.Args)
+	}
+	if !reflect.DeepEqual(cmd.Env, []string{"WINEPREFIX=" + e.Prefix + "/pfx/", "PROTONPATH=" + proton, "GAMEID=umu-battlenet",
+		"STEAM_COMPAT_DATA_PATH=" + e.Prefix, "SteamAppId=battlenet", "WINEDLLOVERRIDES=dxgi=n", "WINEDLLOVERRIDES=dxgi=n;winemenubuilder.exe="}) {
+		t.Fatal(cmd.Env)
+	}
+	must(t, os.Remove(filepath.Join(proc, "8/ns/user")))
+	must(t, os.Symlink("user:[1]", filepath.Join(proc, "8/ns/user")))
+	if cmd = got.command("app.exe"); !reflect.DeepEqual(cmd.Args, []string{want.Wine, "app.exe"}) {
+		t.Fatal(cmd.Args)
+	}
+
+	// The saved launcher starts its own session once Battle.net has closed.
+	state, err := json.Marshal(got)
+	must(t, err)
+	home := t.TempDir()
+	must(t, writeFile(filepath.Join(home, "unspire/wine.json"), state, 0600))
+	must(t, os.RemoveAll(filepath.Join(proc, "8")))
+	if _, err = saved(home); err == nil || !strings.Contains(err.Error(), "umu-run") {
+		t.Fatal(err)
+	}
+	must(t, writeFile(filepath.Join(bin, "umu-run"), []byte("#!/bin/sh\n"), 0755))
+	menu, err := saved(home)
+	if err != nil || !reflect.DeepEqual(menu, want) {
+		t.Fatal(menu, err)
+	}
+	cmd = menu.command("app.exe")
+	if !reflect.DeepEqual(cmd.Args, []string{"umu-run", "app.exe"}) {
+		t.Fatal(cmd.Args)
+	}
+	var values []string
+	for _, kv := range cmd.Environ() {
+		switch key, _, _ := strings.Cut(kv, "="); key {
+		case "WINEPREFIX", "PROTONPATH", "GAMEID", "PROTON_VERB", "WINEDLLOVERRIDES":
+			values = append(values, kv)
+		}
+	}
+	sort.Strings(values)
+	if !reflect.DeepEqual(values, []string{"GAMEID=umu-battlenet", "PROTONPATH=" + proton, "PROTON_VERB=runinprefix",
+		"WINEDLLOVERRIDES=winemenubuilder.exe=", "WINEPREFIX=" + e.Prefix}) {
+		t.Fatal(values)
+	}
+	must(t, os.RemoveAll(proton))
+	if !slices.Contains(menu.command("app.exe").Env, "PROTONPATH=GE-Proton") {
+		t.Fatal("kept a removed Proton build")
+	}
+
+	// A native Wine environment is saved without the umu fields.
+	if state, err = json.Marshal(e); err != nil || strings.Contains(string(state), "Proton") {
+		t.Fatal(string(state), err)
 	}
 }
 

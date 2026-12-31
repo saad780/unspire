@@ -188,7 +188,7 @@ func install(home string, env environment) (string, error) {
 	return path, saveLauncher(home, env)
 }
 
-// A sandbox or Proton must start setup with its own environment and runtime.
+// A sandbox or Steam must start setup with its own environment and runtime.
 func exportInstaller() error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -254,7 +254,11 @@ func run() error {
 		return err
 	}
 	if *check {
-		fmt.Println(env.Prefix, env.Wine)
+		if env.umu() {
+			fmt.Println(env.Prefix, env.Proton, env.GameID, "(umu-launcher)")
+		} else {
+			fmt.Println(env.Prefix, env.Wine)
+		}
 		return nil
 	}
 

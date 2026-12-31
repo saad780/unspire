@@ -32,6 +32,12 @@ native Lutris with Wine. It reuses that copy of Wine and its prefix (the folder 
 `~/.local/share/unspire` or `$XDG_DATA_HOME/unspire`. It never needs root access. If you
 move the game to another prefix or change Wine runners, run setup again.
 
+Omarchy's Battle.net, and others started by umu-launcher with Proton, install the same
+way. While Battle.net is open, PsiLink joins its Proton session with `nsenter`, because
+StarCraft only starts when both share one session. Otherwise it starts its own with
+`umu-run`, so keep umu-launcher installed. If you open Battle.net while PsiLink is
+running, close both and start Battle.net first.
+
 ## Updates
 
 Once connected to a PsiLink server that offers updates, the Windows client inside Wine
@@ -72,8 +78,9 @@ of an existing Linux menu entry, run **Install PsiLink** once in the same Wine e
   `%APPDATA%\PsiLink-Local\logs` or, for upgrades, `%APPDATA%\Unspire-Local\logs`.
 
 For diagnostics, run `"./Install PsiLink" --check` from the extracted folder. It prints
-the detected prefix and runner without installing anything. If necessary, specify both
-paths explicitly for a native Wine installation.
+the detected prefix and runner without installing anything. For umu-launcher it prints
+the prefix, Proton build and game ID. If necessary, specify both paths explicitly for a
+native Wine installation.
 
 ```sh
 "./Install PsiLink" --prefix "$HOME/Games/battlenet" --wine /usr/bin/wine
